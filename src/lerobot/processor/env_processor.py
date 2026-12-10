@@ -88,19 +88,23 @@ class LiberoProcessorStep(ObservationProcessorStep):
         """
         Transforms feature keys from the LIBERO format to the LeRobot standard.
         """
-        new_features = {ft: feats.copy() for ft, feats in features.items()}
+        new_features: dict[PipelineFeatureType, dict[str, PolicyFeature]] = {}
 
-        # rebuild the observation STATE features around our new flattened state
-        observation_features = {
-            key: feature
-            for key, feature in new_features.get(PipelineFeatureType.OBSERVATION, {}).items()
-            if feature.type is not FeatureType.STATE
-        }
-        observation_features[OBS_STATE] = PolicyFeature(
+        # copy over non-STATE features
+        for ft, feats in features.items():
+            if ft != FeatureType.STATE:
+                new_features[ft] = feats.copy()
+
+        # rebuild STATE features
+        state_feats = {}
+
+        # add our new flattened state
+        state_feats[OBS_STATE] = PolicyFeature(
             type=FeatureType.STATE,
             shape=(8,),  # [eef_pos(3), axis_angle(3), gripper(2)]
         )
-        new_features[PipelineFeatureType.OBSERVATION] = observation_features
+
+        new_features[FeatureType.STATE] = state_feats
 
         return new_features
 

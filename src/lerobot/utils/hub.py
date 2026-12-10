@@ -13,8 +13,6 @@
 # limitations under the License.
 
 import builtins
-from collections.abc import Iterable
-from os import PathLike
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
@@ -22,88 +20,7 @@ from typing import Any, TypeVar
 from huggingface_hub import HfApi
 from huggingface_hub.utils import validate_hf_hub_args
 
-from .constants import CHECKPOINTS_DIR
-
 T = TypeVar("T", bound="HubMixin")
-
-
-def sanitize_checkpoint_consent(config: Any, *, remove: bool = False) -> bool:
-    """Clear serialized code consent recursively; callers apply their overrides afterwards."""
-    modified = False
-    values: Iterable[Any]
-    if isinstance(config, dict):
-        if "trust_remote_code" in config:
-            if remove:
-                config.pop("trust_remote_code")
-            else:
-                config["trust_remote_code"] = False
-            modified = True
-        values = config.values()
-    elif isinstance(config, list):
-        values = config
-    else:
-        return False
-    for value in values:
-        modified = sanitize_checkpoint_consent(value, remove=remove) or modified
-    return modified
-
-
-def split_hub_reference(
-    name: str | PathLike, revision: str | None = None
-) -> tuple[str | PathLike, str | None]:
-    """Resolve ``repo@revision``, preserving local paths and unpinned loader defaults."""
-    if isinstance(name, str) and "@" in name and not Path(name).is_absolute() and not Path(name).exists():
-        repo, revision = name.split("@", 1)
-        if not repo or not revision:
-            raise ValueError(f"Expected 'repo@revision', got {name!r}")
-        return repo, revision
-    return name, revision
-
-
-def validate_dataset_subfolder(subfolder: str | None) -> None:
-    """Validate that ``subfolder`` is ``None`` or a clean relative POSIX path."""
-    if subfolder is None:
-        return
-    if "\\" in subfolder or any(part in ("", ".", "..") for part in subfolder.split("/")):
-        raise ValueError(
-            f"subfolder={subfolder!r} must be a relative POSIX path "
-            "without leading or trailing '/', backslashes, '.', '..' or empty segments."
-        )
-
-
-# Sharded-training resume artifacts (torch DCP shard dirs + shard files). Published model repos
-# carry safetensors only, so publishing uploads exclude these — checkpoint pushes (which exist
-# for resume, not distribution) deliberately do not.
-def find_latest_hub_checkpoint(
-    repo_id: str,
-    *,
-    token: str | bool | None = None,
-    revision: str | None = None,
-) -> str | None:
-    """Repo-relative path of the most recent checkpoint in a training repo.
-
-    Training runs push checkpoints to ``checkpoints/<step>/`` (see
-    ``push_checkpoint_to_hub``). This lists those step dirs and returns
-    ``checkpoints/<highest-step>``, or ``None`` if the repo has no checkpoints.
-
-    Args:
-        repo_id (str): The Hub model repo to inspect.
-        token (str | bool | None): Hub authentication token. Defaults to None (the token
-            cached by `hf auth login`).
-        revision (str | None): Repo revision to list. Defaults to None (the default branch).
-
-    Returns:
-        str | None: The repo-relative path `checkpoints/<highest-step>`, or None if the repo
-            has no checkpoints.
-    """
-    files = HfApi().list_repo_files(repo_id=repo_id, repo_type="model", revision=revision, token=token)
-    prefix = f"{CHECKPOINTS_DIR}/"
-    steps = {
-        name for f in files if f.startswith(prefix) and (name := f[len(prefix) :].split("/", 1)[0]).isdigit()
-    }
-    if not steps:
-        return None
-    return f"{CHECKPOINTS_DIR}/{max(steps, key=int)}"
 
 
 class HubMixin:
@@ -195,13 +112,11 @@ class HubMixin:
             force_download (`bool`, *optional*, defaults to `False`):
                 Whether to force (re-)downloading the files from the Hub, overriding the existing cache.
             proxies (`Dict[str, str]`, *optional*):
-                Kept for backward compatibility and ignored. Configure proxies with the
-                `HTTP_PROXY` and `HTTPS_PROXY` environment variables instead.
-            resume_download (`bool`, *optional*):
-                Kept for backward compatibility and ignored. Downloads always resume when possible.
+                A dictionary of proxy servers to use by protocol or endpoint, e.g., `{'http': 'foo.bar:3128',
+                'http://hostname': 'foo.bar:4012'}`. The proxies are used on every request.
             token (`str` or `bool`, *optional*):
                 The token to use as HTTP bearer authorization for remote files. By default, it will use the token
-                cached when running `hf auth login`.
+                cached when running `huggingface-cli login`.
             cache_dir (`str`, `Path`, *optional*):
                 Path to the folder where cached files are stored.
             local_files_only (`bool`, *optional*, defaults to `False`):
@@ -225,17 +140,13 @@ class HubMixin:
         ignore_patterns: list[str] | str | None = None,
         delete_patterns: list[str] | str | None = None,
         card_kwargs: dict[str, Any] | None = None,
-    ) -> str | None:
+    ) -> str:
         """
         Upload model checkpoint to the Hub.
 
         Use `allow_patterns` and `ignore_patterns` to precisely filter which files should be pushed to the hub. Use
         `delete_patterns` to delete existing remote files in the same commit. See [`upload_folder`] reference for more
         details.
-
-        Distributed contract: call on EVERY rank. `save_pretrained` runs on all ranks — for
-        sharded objects it can contain a collective gather (rank-gating it would deadlock) —
-        while repo creation and the upload happen on the main process only.
 
         Args:
             repo_id (`str`):
@@ -247,7 +158,7 @@ class HubMixin:
                 If `None` (default), the repo will be public unless the organization's default is private.
             token (`str`, *optional*):
                 The token to use as HTTP bearer authorization for remote files. By default, it will use the token
-                cached when running `hf auth login`.
+                cached when running `huggingface-cli login`.
             branch (`str`, *optional*):
                 The git branch on which to push the model. This defaults to `"main"`.
             create_pr (`boolean`, *optional*):
@@ -262,17 +173,11 @@ class HubMixin:
                 Additional arguments passed to the card template to customize the card.
 
         Returns:
-            `str` or `None`: The url of the commit of your object in the given repository, or
-            `None` on non-main ranks of a distributed run (only the main process uploads).
+            The url of the commit of your object in the given repository.
         """
-        # Lazy import: hub code must not import the distributed package at module load
-        # (configs -> hub is on the import path of lerobot.distributed itself).
-        from lerobot.distributed import is_main_process
+        api = HfApi(token=token)
+        repo_id = api.create_repo(repo_id=repo_id, private=private, exist_ok=True).repo_id
 
-        # Distributed contract: `save_pretrained` runs on EVERY rank — for sharded policies it
-        # contains a collective gather (rank-gating it would deadlock) and it writes into this
-        # rank's private tmpdir only on the main process. Repo creation and upload are then
-        # main-process-only.
         if commit_message is None:
             if "Policy" in self.__class__.__name__:
                 commit_message = "Upload policy"
@@ -281,13 +186,10 @@ class HubMixin:
             else:
                 commit_message = f"Upload {self.__class__.__name__}"
 
+        # Push the files to the repo in a single commit
         with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             saved_path = Path(tmp) / repo_id
             self.save_pretrained(saved_path, card_kwargs=card_kwargs)
-            if not is_main_process():
-                return None
-            api = HfApi(token=token)
-            repo_id = api.create_repo(repo_id=repo_id, private=private, exist_ok=True).repo_id
             return api.upload_folder(
                 repo_id=repo_id,
                 repo_type="model",

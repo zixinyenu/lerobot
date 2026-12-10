@@ -16,9 +16,11 @@
 
 import logging
 import time
+from typing import Any
 
-from lerobot.lerobot_types import RobotAction
-from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, MotorState
+from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+from lerobot.motors.damiao import DamiaoMotorsBus
+from lerobot.types import RobotAction
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..teleoperator import Teleoperator
@@ -98,10 +100,15 @@ class OpenArmLeader(Teleoperator):
 
         # Run calibration if needed
         if not self.is_calibrated and calibrate:
-            logger.info(f"No calibration file found for {self.id}, running calibration")
+            logger.info(
+                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+            )
             self.calibrate()
 
         self.configure()
+
+        if self.is_calibrated:
+            self.bus.set_zero_position()
 
         logger.info(f"{self} connected.")
 
@@ -188,12 +195,12 @@ class OpenArmLeader(Teleoperator):
         """
         start = time.perf_counter()
 
-        action_dict: RobotAction = {}
+        action_dict: dict[str, Any] = {}
 
         # Use sync_read_all_states to get pos/vel/torque in one go
         states = self.bus.sync_read_all_states()
         for motor in self.bus.motors:
-            state: MotorState | dict[str, float] = states.get(motor, {})
+            state = states.get(motor, {})
             action_dict[f"{motor}.pos"] = state.get("position")
             if self.config.use_velocity_and_torque:
                 action_dict[f"{motor}.vel"] = state.get("velocity")

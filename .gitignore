@@ -156,8 +156,8 @@ nautilus/*.yaml
 sbatch*.sh
 
 ### Miscellaneous ###
-# Trackio artifact downloads
-.trackio/
+# W&B
+wandb/
 
 # Dev scripts
 .dev/

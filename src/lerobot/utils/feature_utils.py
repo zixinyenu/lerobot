@@ -21,7 +21,6 @@ in the codebase – including modules that are part of the *minimal* install –
 without triggering the ``lerobot.datasets`` package guard.
 """
 
-from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -46,33 +45,30 @@ def _validate_feature_names(features: dict[str, dict]) -> None:
 
 
 def hw_to_dataset_features(
-    hw_features: Mapping[str, type | tuple[int, ...] | PolicyFeature], prefix: str, use_video: bool = True
-) -> dict[str, dict[str, Any]]:
+    hw_features: dict[str, type | tuple], prefix: str, use_video: bool = True
+) -> dict[str, dict]:
     """Convert hardware-specific features to a LeRobot dataset feature dictionary.
 
     This function takes a dictionary describing hardware outputs (like joint states
     or camera image shapes) and formats it into the standard LeRobot feature
-    specification. Single-channel cameras (shape ``(H, W, 1)``) are flagged as depth
-    maps via ``info["is_depth_map"] = True``; three-channel cameras ``(H, W, 3)`` are
-    treated as RGB.
+    specification.
 
     Args:
-        hw_features (Mapping): Mapping from feature names to their type (``float`` for joints),
-            shape (tuple for images), or a :class:`PolicyFeature` (non-visual ones count as joints).
+        hw_features (dict): Dictionary mapping feature names to their type (float for
+            joints) or shape (tuple for images).
         prefix (str): The prefix to add to the feature keys (e.g., "observation"
             or "action").
         use_video (bool): If True, image features are marked as "video", otherwise "image".
 
     Returns:
-        dict: A LeRobot features dictionary. Depth cameras carry ``info["is_depth_map"] = True``.
+        dict: A LeRobot features dictionary.
     """
-    features: dict[str, dict[str, Any]] = {}
+    features = {}
     joint_fts = {
         key: ftype
         for key, ftype in hw_features.items()
         if ftype is float or (isinstance(ftype, PolicyFeature) and ftype.type != FeatureType.VISUAL)
     }
-    # TODO(CarolinePascal): we should not rely on the shape to determine if a feature is a camera !
     cam_fts = {key: shape for key, shape in hw_features.items() if isinstance(shape, tuple)}
 
     if joint_fts and prefix == ACTION:
@@ -90,19 +86,11 @@ def hw_to_dataset_features(
         }
 
     for key, shape in cam_fts.items():
-        dtype = "video" if use_video else "image"
-        if len(shape) == 3 and shape[2] in (1, 3):
-            features[f"{prefix}.images.{key}"] = {
-                "dtype": dtype,
-                "shape": shape,
-                "names": ["height", "width", "channels"],
-                "info": {"is_depth_map": shape[2] == 1},
-            }
-        else:
-            raise ValueError(
-                f"Camera feature '{key}' has shape {shape}. "
-                f"Expected a 3-tuple (H, W, C), e.g. (480, 640, 3) for RGB or (480, 640, 1) for depth."
-            )
+        features[f"{prefix}.images.{key}"] = {
+            "dtype": "video" if use_video else "image",
+            "shape": shape,
+            "names": ["height", "width", "channels"],
+        }
 
     _validate_feature_names(features)
     return features
@@ -161,11 +149,11 @@ def dataset_to_policy_features(features: dict[str, dict]) -> dict[str, PolicyFea
             type = FeatureType.VISUAL
             if len(shape) != 3:
                 raise ValueError(f"Number of dimensions of {key} != 3 (shape={shape})")
-            else:
-                names = ft["names"]
-                # Backward compatibility for "channel" which is an error introduced in LeRobotDataset v2.0 for ported datasets.
-                if names[2] in ["channel", "channels"]:  # (h, w, c) -> (c, h, w)
-                    shape = (shape[2], shape[0], shape[1])
+
+            names = ft["names"]
+            # Backward compatibility for "channel" which is an error introduced in LeRobotDataset v2.0 for ported datasets.
+            if names[2] in ["channel", "channels"]:  # (h, w, c) -> (c, h, w)
+                shape = (shape[2], shape[0], shape[1])
         elif key == OBS_ENV_STATE:
             type = FeatureType.ENV
         elif key.startswith(OBS_STR):

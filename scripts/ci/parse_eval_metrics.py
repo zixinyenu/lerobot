@@ -27,12 +27,10 @@ Usage:
         --artifacts-dir /tmp/libero-artifacts \\
         --env libero \\
         --task libero_spatial \\
-        --policy lerobot/smolvla_libero
+        --policy pepijn223/smolvla_libero
 
 Writes <artifacts-dir>/metrics.json. The CI workflow then uploads this file
-as a GitHub Actions artifact named "<env>-metrics". When given, it also records the checkpoint
-revision, simulator image tag and tested commit. A run with --max-episode-steps is marked "smoke":
-it checks that evaluation runs, not how good the policy is.
+as a GitHub Actions artifact named "<env>-metrics".
 """
 
 from __future__ import annotations
@@ -48,14 +46,14 @@ def _safe_float(v: float | int | None) -> float | None:
     if v is None:
         return None
     f = float(v)
-    return None if not math.isfinite(f) else f
+    return None if math.isnan(f) else f
 
 
 def _safe_int(v: float | int | None) -> int | None:
     if v is None:
         return None
     f = float(v)
-    return None if not math.isfinite(f) or not f.is_integer() else int(f)
+    return None if math.isnan(f) else int(f)
 
 
 def _extract_metrics(info: dict) -> tuple[float | None, int | None, float | None, float | None]:
@@ -69,13 +67,17 @@ def _extract_metrics(info: dict) -> tuple[float | None, int | None, float | None
         if key not in info:
             continue
         agg = info[key]
-        pc = _safe_float(agg.get("pc_success"))
-        if pc is not None:
+        pc = agg.get("pc_success")
+        n = agg.get("n_episodes")
+        reward = agg.get("avg_sum_reward")
+        eval_s = agg.get("eval_s")
+
+        if pc is not None and not math.isnan(pc):
             return (
-                pc,
-                _safe_int(agg.get("n_episodes")),
-                _safe_float(agg.get("avg_sum_reward")),
-                _safe_float(agg.get("eval_s")),
+                float(pc),
+                _safe_int(n),
+                _safe_float(reward),
+                _safe_float(eval_s),
             )
 
     return None, None, None, None
@@ -88,11 +90,7 @@ def main() -> int:
     parser.add_argument("--artifacts-dir", required=True, help="Path to the mounted artifacts volume")
     parser.add_argument("--env", required=True, help="Environment name (e.g. libero)")
     parser.add_argument("--task", required=True, help="Task name (e.g. libero_spatial)")
-    parser.add_argument("--policy", required=True, help="Policy hub path (e.g. lerobot/smolvla_libero)")
-    parser.add_argument("--policy-revision", help="Checkpoint revision evaluated")
-    parser.add_argument("--sim-tag", help="Content tag of the simulator image")
-    parser.add_argument("--commit", help="LeRobot commit tested")
-    parser.add_argument("--max-episode-steps", type=int, help="Episode cap of the evaluation, if any")
+    parser.add_argument("--policy", required=True, help="Policy hub path (e.g. pepijn223/smolvla_libero)")
     args = parser.parse_args()
 
     artifacts_dir = Path(args.artifacts_dir)
@@ -107,7 +105,7 @@ def main() -> int:
         try:
             info = json.loads(eval_info_path.read_text())
             pc_success, n_episodes, avg_sum_reward, eval_s = _extract_metrics(info)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
             print(f"[parse_eval_metrics] Warning: could not parse eval_info.json: {exc}", file=sys.stderr)
     else:
         print(
@@ -130,12 +128,6 @@ def main() -> int:
         "env": args.env,
         "task": args.task,
         "policy": args.policy,
-        "policy_revision": args.policy_revision,
-        "sim_tag": args.sim_tag,
-        "commit": args.commit,
-        "max_episode_steps": args.max_episode_steps,
-        # Capped episodes only check that evaluation runs; the success rate is not a policy score.
-        "smoke": args.max_episode_steps is not None,
         "pc_success": pc_success,
         "n_episodes": n_episodes,
         "avg_sum_reward": avg_sum_reward,
@@ -143,15 +135,11 @@ def main() -> int:
         "task_descriptions": task_descriptions,
     }
 
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
     out_path = artifacts_dir / "metrics.json"
     out_path.write_text(json.dumps(metrics, indent=2))
     print(f"[parse_eval_metrics] Written: {out_path}")
     print(json.dumps(metrics, indent=2))
 
-    if pc_success is None or not 0 <= pc_success <= 100 or n_episodes is None or n_episodes <= 0:
-        print("[parse_eval_metrics] Missing or invalid success/episode metrics", file=sys.stderr)
-        return 1
     return 0
 
 

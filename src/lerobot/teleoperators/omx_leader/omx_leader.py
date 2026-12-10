@@ -17,12 +17,11 @@
 import logging
 import time
 
-from lerobot.motors import (
+from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+from lerobot.motors.dynamixel import (
     DriveMode,
-    Motor,
-    MotorCalibration,
-    MotorNormMode,
-    SerialMotorsBus,
+    DynamixelMotorsBus,
+    OperatingMode,
 )
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
@@ -44,7 +43,7 @@ class OmxLeader(Teleoperator):
     def __init__(self, config: OmxLeaderConfig):
         super().__init__(config)
         self.config = config
-        self.bus = SerialMotorsBus(
+        self.bus = DynamixelMotorsBus(
             port=self.config.port,
             motors={
                 "shoulder_pan": Motor(1, "xl330-m288", MotorNormMode.RANGE_M100_100),
@@ -89,7 +88,8 @@ class OmxLeader(Teleoperator):
         self.bus.disable_torque()
         logger.info(f"\nUsing factory default calibration values for {self}")
         logger.info(f"\nWriting default configuration of {self} to the motors")
-        self.bus.set_operating_mode("extended_position")
+        for motor in self.bus.motors:
+            self.bus.write("Operating_Mode", motor, OperatingMode.EXTENDED_POSITION.value)
 
         for motor in self.bus.motors:
             if motor == "gripper":
@@ -98,14 +98,14 @@ class OmxLeader(Teleoperator):
                 self.bus.write("Drive_Mode", motor, DriveMode.NON_INVERTED.value)
         drive_modes = {motor: 1 if motor == "gripper" else 0 for motor in self.bus.motors}
 
-        self.calibration: dict[str, MotorCalibration] = {}
+        self.calibration = {}
         for motor, m in self.bus.motors.items():
             self.calibration[motor] = MotorCalibration(
                 id=m.id,
                 drive_mode=drive_modes[motor],
                 homing_offset=0 if motor != "gripper" else 100,
                 range_min=0,
-                range_max=self.bus.resolution(m.model) - 1,
+                range_max=4095,
             )
 
         self.bus.write_calibration(self.calibration)
@@ -121,7 +121,7 @@ class OmxLeader(Teleoperator):
                 # can't rotate more than 360 degrees (from 0 to 4095) And some mistake can happen while
                 # assembling the arm, you could end up with a servo with a position 0 or 4095 at a crucial
                 # point
-                self.bus.set_operating_mode("extended_position", motor)
+                self.bus.write("Operating_Mode", motor, OperatingMode.EXTENDED_POSITION.value)
 
             if motor == "gripper":
                 self.bus.write("Drive_Mode", motor, DriveMode.INVERTED.value)
@@ -133,7 +133,7 @@ class OmxLeader(Teleoperator):
         # its goal position is a complete grasp (both gripper fingers are ordered to join and reach a touch).
         # For the leader gripper, it means we can use it as a physical trigger, since we can force with our finger
         # to make it move, and it will move back to its original target position when we release the force.
-        self.bus.set_operating_mode("current_based_position", "gripper")
+        self.bus.write("Operating_Mode", "gripper", OperatingMode.CURRENT_POSITION.value)
         self.bus.write("Current_Limit", "gripper", 100)
         self.bus.write("Goal_Current", "gripper", 100)
         self.bus.write("Homing_Offset", "gripper", 100)
@@ -143,7 +143,10 @@ class OmxLeader(Teleoperator):
             self.bus.write("Goal_Position", "gripper", self.config.gripper_open_pos)
 
     def setup_motors(self) -> None:
-        self.bus.setup_motors()
+        for motor in reversed(self.bus.motors):
+            input(f"Connect the controller board to the '{motor}' motor only and press enter.")
+            self.bus.setup_motor(motor)
+            print(f"'{motor}' motor id set to {self.bus.motors[motor].id}")
 
     @check_if_not_connected
     def get_action(self) -> dict[str, float]:

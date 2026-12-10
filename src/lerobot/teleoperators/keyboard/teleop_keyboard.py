@@ -15,14 +15,15 @@
 # limitations under the License.
 
 import logging
+import os
+import sys
 import time
 from queue import Queue
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
-from lerobot.lerobot_types import RobotAction
+from lerobot.types import RobotAction
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.import_utils import _pynput_available, require_package
-from lerobot.utils.keyboard_input import pynput_can_capture
 
 from ..teleoperator import Teleoperator
 from ..utils import TeleopEvents
@@ -33,16 +34,17 @@ from .configuration_keyboard import (
 )
 
 PYNPUT_AVAILABLE = _pynput_available
-if TYPE_CHECKING:
-    from pynput import keyboard
-else:
-    keyboard = None
-    if PYNPUT_AVAILABLE:
-        try:
-            from pynput import keyboard
-        except Exception as e:  # installed but not importable here, e.g. no reachable X display
+keyboard = None
+if PYNPUT_AVAILABLE:
+    try:
+        if ("DISPLAY" not in os.environ) and ("linux" in sys.platform):
+            logging.info("No DISPLAY set. Skipping pynput import.")
             PYNPUT_AVAILABLE = False
-            logging.info("Could not import pynput keyboard backend: %s", e)
+        else:
+            from pynput import keyboard
+    except Exception as e:
+        PYNPUT_AVAILABLE = False
+        logging.info(f"Could not import pynput: {e}")
 
 
 class KeyboardTeleop(Teleoperator):
@@ -59,16 +61,18 @@ class KeyboardTeleop(Teleoperator):
         self.config = config
         self.robot_type = config.type
 
-        # Key events are `(key, is_pressed)`; `key` is a character, a `keyboard.Key` member or `None` if unmapped.
-        self.event_queue: Queue[tuple[str | keyboard.Key | None, bool]] = Queue()
-        self.current_pressed: dict[str | keyboard.Key | None, bool] = {}
-        self.listener: keyboard.Listener | None = None
-        self.logs: dict[str, float] = {}
+        self.event_queue = Queue()
+        self.current_pressed = {}
+        self.listener = None
+        self.logs = {}
 
     @property
     def action_features(self) -> dict:
-        # Pressed keys have no static feature layout; subclasses with a fixed action space override this.
-        raise NotImplementedError(f"{self.__class__.__name__} exposes no static action features.")
+        return {
+            "dtype": "float32",
+            "shape": (len(self.arm),),
+            "names": {"motors": list(self.arm.motors)},
+        }
 
     @property
     def feedback_features(self) -> dict:
@@ -80,12 +84,11 @@ class KeyboardTeleop(Teleoperator):
 
     @property
     def is_calibrated(self) -> bool:
-        # Keyboard input needs no calibration.
-        return True
+        pass
 
     @check_if_already_connected
-    def connect(self, calibrate: bool = True) -> None:
-        if PYNPUT_AVAILABLE and pynput_can_capture():
+    def connect(self) -> None:
+        if PYNPUT_AVAILABLE:
             logging.info("pynput is available - enabling local keyboard listener.")
             self.listener = keyboard.Listener(
                 on_press=self._on_press,
@@ -93,13 +96,7 @@ class KeyboardTeleop(Teleoperator):
             )
             self.listener.start()
         else:
-            logging.warning(
-                "Keyboard teleoperation is unavailable in this environment. pynput can only "
-                "capture key events on an X11 session (Linux), a Windows desktop, or macOS with "
-                "Accessibility / Input Monitoring granted - not on Wayland or headless machines. "
-                "This keyboard teleoperator will produce no actions; use an X11 session, a "
-                "gamepad, or a leader-arm teleoperator instead."
-            )
+            logging.info("pynput not available - skipping local keyboard listener.")
             self.listener = None
 
     def calibrate(self) -> None:
@@ -127,10 +124,8 @@ class KeyboardTeleop(Teleoperator):
     def configure(self):
         pass
 
+    @check_if_not_connected
     def get_action(self) -> RobotAction:
-        # Esc disconnects the keyboard; report no pressed keys so a mapped base stops instead of erroring.
-        if not self.is_connected:
-            return {}
         before_read_t = time.perf_counter()
 
         self._drain_pressed_keys()
@@ -139,7 +134,7 @@ class KeyboardTeleop(Teleoperator):
         action = {key for key, val in self.current_pressed.items() if val}
         self.logs["read_pos_dt_s"] = time.perf_counter() - before_read_t
 
-        return cast(RobotAction, dict.fromkeys(action, None))
+        return dict.fromkeys(action, None)
 
     def send_feedback(self, feedback: dict[str, Any]) -> None:
         pass
@@ -162,7 +157,7 @@ class KeyboardEndEffectorTeleop(KeyboardTeleop):
     def __init__(self, config: KeyboardEndEffectorTeleopConfig):
         super().__init__(config)
         self.config = config
-        self.misc_keys_queue: Queue[str | keyboard.Key | None] = Queue()
+        self.misc_keys_queue = Queue()
 
     @property
     def action_features(self) -> dict:
@@ -223,7 +218,7 @@ class KeyboardEndEffectorTeleop(KeyboardTeleop):
 
         return action_dict
 
-    def get_teleop_events(self) -> dict[TeleopEvents, bool]:
+    def get_teleop_events(self) -> dict[str, Any]:
         """
         Get extra control events from the keyboard such as intervention status,
         episode termination, success indicators, etc.

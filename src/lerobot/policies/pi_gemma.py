@@ -14,11 +14,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from torch.nn import functional as F  # noqa: N812
 
 from lerobot.utils.import_utils import _transformers_available
 
@@ -88,11 +87,6 @@ class PiGemmaRMSNorm(nn.Module):
     Adaptive RMSNorm for PI Gemma (AdaRMS).
     When cond_dim is set, uses cond to modulate scale/shift/gate; otherwise behaves like standard GemmaRMSNorm.
     forward(x, cond=None) returns (output, gate) for use with _gated_residual.
-
-    ``cond`` may be ``(batch_size, cond_dim)`` — one modulation shared by every token — or
-    ``(batch_size, seq_len, cond_dim)``, which lets scale/shift/gate differ per token. The
-    per-token form is what training-time RTC needs to mark the clean action prefix with its
-    own flow timestep (arXiv 2512.05964); it adds no parameters.
     """
 
     def __init__(self, dim: int, eps: float = 1e-6, cond_dim: int | None = None):
@@ -126,16 +120,8 @@ class PiGemmaRMSNorm(nn.Module):
             return normed.type_as(x), None
         if cond.shape[-1] != self.cond_dim:
             raise ValueError(f"Expected cond dim {self.cond_dim}, got {cond.shape[-1]}")
-        if cond.ndim not in (2, 3):
-            raise ValueError(f"cond must be (B, cond_dim) or (B, T, cond_dim), got {tuple(cond.shape)}")
-        if x.ndim == 3 and cond.ndim == 3 and cond.shape[1] != x.shape[1]:
-            raise ValueError(
-                f"Per-token cond has {cond.shape[1]} tokens but x has {x.shape[1]}; shapes must match."
-            )
         modulation = self.dense(cond)
-        if x.ndim == 3 and modulation.ndim == 2:
-            # Scalar-per-sample cond: add the token axis so one modulation broadcasts over
-            # all tokens. A per-token cond already carries that axis and must not gain another.
+        if len(x.shape) == 3:
             modulation = modulation.unsqueeze(1)
         scale, shift, gate = modulation.chunk(3, dim=-1)
         normed = normed * (1 + scale.float()) + shift.float()
@@ -204,12 +190,12 @@ def _get_pi_gemma_decoder_layer_base():
     return _PiGemmaDecoderLayerBase
 
 
-class PiGemmaModel(GemmaModel):
+class PiGemmaModel(GemmaModel):  # type: ignore[misc]
     """
     GemmaModel extended with AdaRMS (adaptive RMSNorm) and gated residuals when config.use_adarms is True.
     """
 
-    def __init__(self, config: GemmaConfig, **kwargs: Any) -> None:
+    def __init__(self, config: GemmaConfig, **kwargs):
         super().__init__(config, **kwargs)
         # Free parent-allocated layers/norm before replacing to avoid ~2x peak memory.
         del self.layers
@@ -218,12 +204,10 @@ class PiGemmaModel(GemmaModel):
         #     return
         cond_dim = getattr(config, "adarms_cond_dim", None)
         pi_gemma_decoder_layer_base = _get_pi_gemma_decoder_layer_base()
-        self.layers: nn.ModuleList = nn.ModuleList(
+        self.layers = nn.ModuleList(
             [pi_gemma_decoder_layer_base(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.norm: PiGemmaRMSNorm = PiGemmaRMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps, cond_dim=cond_dim
-        )
+        self.norm = PiGemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps, cond_dim=cond_dim)
 
     def forward(
         self,
@@ -240,9 +224,8 @@ class PiGemmaModel(GemmaModel):
         **kwargs,
     ) -> BaseModelOutputWithPast:
         """
-        adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)` or
-            `(batch_size, seq_len, cond_dim)`, *optional*):
-            Condition for ADARMS. The per-token form drives training-time RTC.
+        adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)`, *optional*):
+            Condition for ADARMS.
         """
         output_attentions = (
             output_attentions if output_attentions is not None else self.config.output_attentions
@@ -282,6 +265,7 @@ class PiGemmaModel(GemmaModel):
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
+            cache_position=cache_position,
             past_key_values=past_key_values,
             position_ids=position_ids,
         )
@@ -300,11 +284,11 @@ class PiGemmaModel(GemmaModel):
         # See https://github.com/huggingface/transformers/pull/29402
 
         # decoder layers
-        all_hidden_states: tuple[torch.Tensor, ...] | None = () if output_hidden_states else None
-        all_self_attns: tuple[torch.Tensor, ...] | None = () if output_attentions else None
+        all_hidden_states = () if output_hidden_states else None
+        all_self_attns = () if output_attentions else None
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            if all_hidden_states is not None:
+            if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
             layer_outputs = decoder_layer(
@@ -322,13 +306,13 @@ class PiGemmaModel(GemmaModel):
 
             hidden_states = layer_outputs
 
-            if all_self_attns is not None:
+            if output_attentions:
                 all_self_attns += (layer_outputs[1],)
 
         hidden_states, _ = self.norm(hidden_states, adarms_cond)
 
         # add hidden states from the last decoder layer
-        if all_hidden_states is not None:
+        if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
         return BaseModelOutputWithPast(
@@ -339,16 +323,16 @@ class PiGemmaModel(GemmaModel):
         )
 
 
-class PiGemmaForCausalLM(GemmaForCausalLM):
+class PiGemmaForCausalLM(GemmaForCausalLM):  # type: ignore[misc]
     """
     Causal LM wrapper using PiGemmaModel as the backbone, for consistency with GemmaForCausalLM
     and the language model used in pi0_fast. Use this for the action expert in pi0/pi05.
     """
 
-    def __init__(self, config: GemmaConfig, **kwargs: Any) -> None:
+    def __init__(self, config: GemmaConfig, **kwargs):
         super().__init__(config, **kwargs)
         del self.model
-        self.model: PiGemmaModel = PiGemmaModel(config)
+        self.model = PiGemmaModel(config)
 
 
 class PaliGemmaModelWithPiGemma(PaliGemmaModel):
@@ -383,39 +367,3 @@ __all__ = [
     "PaliGemmaModelWithPiGemma",
     "PaliGemmaForConditionalGenerationWithPiGemma",
 ]
-
-
-def sdpa_attention_forward(
-    module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-):
-    """Drop-in for ``modeling_gemma.eager_attention_forward`` using
-    ``torch.nn.functional.scaled_dot_product_attention``.
-
-    PyTorch SDPA picks the memory-efficient kernel for arbitrary additive
-    bias masks (the FA backend only accepts causal/sliding-window). On
-    H100 that is ~1.3-1.7x faster and uses ~30-40% less attention memory
-    than the eager softmax(QK^T)+matmul path. Mirrors eager's signature
-    and output shape (``(B, Lq, H, D)``) so call sites are unchanged.
-    """
-    n_rep = module.num_key_value_groups
-    if n_rep > 1:
-        key = key.repeat_interleave(n_rep, dim=1)
-        value = value.repeat_interleave(n_rep, dim=1)
-    if attention_mask is not None and attention_mask.dtype != query.dtype:
-        attention_mask = attention_mask.to(dtype=query.dtype)
-    attn_output = F.scaled_dot_product_attention(
-        query,
-        key,
-        value,
-        attn_mask=attention_mask,
-        dropout_p=dropout if module.training else 0.0,
-        is_causal=False,
-        scale=scaling,
-    )
-    return attn_output.transpose(1, 2).contiguous(), None

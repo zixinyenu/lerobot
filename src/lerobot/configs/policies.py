@@ -19,29 +19,26 @@ import tempfile
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any, TypeVar
 
 import draccus
-import torch
 from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import CONFIG_NAME
 from huggingface_hub.errors import HfHubHTTPError
 
+from lerobot.optim import LRSchedulerConfig, OptimizerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import auto_select_torch_device, is_amp_available, is_torch_device_available
 from lerobot.utils.hub import HubMixin
 
 from .types import FeatureType, PolicyFeature
 
-if TYPE_CHECKING:
-    from lerobot.optim import LRSchedulerConfig, OptimizerConfig
-
 T = TypeVar("T", bound="PreTrainedConfig")
 logger = getLogger(__name__)
 
 
 @dataclass
-class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
+class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):  # type: ignore[misc,name-defined] #TODO: draccus issue
     """
     Base configuration class for policy models.
 
@@ -63,8 +60,6 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     output_features: dict[str, PolicyFeature] | None = field(default_factory=dict)
 
     device: str | None = None  # e.g. "cuda", "cuda:0", "cpu", or "mps"
-    # Parameter storage dtype. None uses PyTorch's default when constructing a policy.
-    dtype: torch.dtype | None = None  # e.g. torch.float32, torch.bfloat16
     # `use_amp` determines whether to use Automatic Mixed Precision (AMP) for training and evaluation. With AMP,
     # automatic gradient scaling is used.
     use_amp: bool = False
@@ -72,7 +67,7 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     # Whether the policy employed PEFT for training.
     use_peft: bool = False
 
-    push_to_hub: bool = True  # TODO: rename; shadows HubMixin.push_to_hub()
+    push_to_hub: bool = True  # type: ignore[assignment] # TODO: use a different name to avoid override
     repo_id: str | None = None
 
     # Upload on private repository on the Hugging Face hub.
@@ -84,15 +79,8 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     # Either the repo ID of a model hosted on the Hub or a path to a directory containing weights
     # saved using `Policy.save_pretrained`. If not provided, the policy is initialized from scratch.
     pretrained_path: Path | None = None
-    # Optional Hub revision (commit hash, branch, or tag) to pin the pretrained model version.
-    pretrained_revision: str | None = None
-    # Caller consent for custom policy processors/tokenizers; never inherited from a checkpoint.
-    trust_remote_code: bool = False
 
     def __post_init__(self) -> None:
-        if self.dtype is not None and not isinstance(self.dtype, torch.dtype):
-            raise ValueError(f"config.dtype must be a torch.dtype or None, got {self.dtype!r}.")
-
         if not self.device or not is_torch_device_available(self.device):
             auto_device = auto_select_torch_device()
             logger.warning(f"Device '{self.device}' is not available. Switching to '{auto_device}'.")
@@ -114,25 +102,25 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
 
     @property
     @abc.abstractmethod
-    def observation_delta_indices(self) -> list[int] | None:
+    def observation_delta_indices(self) -> list | None:  # type: ignore[type-arg] #TODO: No implementation
         raise NotImplementedError
 
     @property
     @abc.abstractmethod
-    def action_delta_indices(self) -> list[int] | None:
+    def action_delta_indices(self) -> list | None:  # type: ignore[type-arg]    #TODO: No implementation
         raise NotImplementedError
 
     @property
     @abc.abstractmethod
-    def reward_delta_indices(self) -> list[int] | None:
+    def reward_delta_indices(self) -> list | None:  # type: ignore[type-arg]    #TODO: No implementation
         raise NotImplementedError
 
     @abc.abstractmethod
-    def get_optimizer_preset(self) -> "OptimizerConfig":
+    def get_optimizer_preset(self) -> OptimizerConfig:
         raise NotImplementedError
 
     @abc.abstractmethod
-    def get_scheduler_preset(self) -> "LRSchedulerConfig | None":
+    def get_scheduler_preset(self) -> LRSchedulerConfig | None:
         raise NotImplementedError
 
     @abc.abstractmethod
@@ -173,12 +161,8 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         return None
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        # Encode against the base class so draccus includes the choice "type" key,
-        # which `from_pretrained` needs to resolve the concrete subclass.
-        config = draccus.encode(self, PreTrainedConfig)
-        config.pop("trust_remote_code", None)  # Runtime consent; absent from older checkpoint schemas.
-        with open(save_directory / CONFIG_NAME, "w") as f:
-            json.dump(config, f, indent=4)
+        with open(save_directory / CONFIG_NAME, "w") as f, draccus.config_type("json"):
+            draccus.dump(self, f, indent=4)
 
     @classmethod
     def from_pretrained(
@@ -192,7 +176,6 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         revision: str | None = None,
-        trust_remote_code: bool = False,
         **policy_kwargs: Any,
     ) -> T:
         model_id = str(pretrained_name_or_path)
@@ -210,6 +193,8 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
                     revision=revision,
                     cache_dir=cache_dir,
                     force_download=force_download,
+                    proxies=proxies,
+                    resume_download=resume_download,
                     token=token,
                     local_files_only=local_files_only,
                 )
@@ -218,42 +203,24 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
                     f"{CONFIG_NAME} not found on the HuggingFace Hub in {model_id}"
                 ) from e
 
+        # HACK: Parse the original config to get the config subclass, so that we can
+        # apply cli overrides.
+        # This is very ugly, ideally we'd like to be able to do that natively with draccus
+        # something like --policy.path (in addition to --policy.type)
+        with draccus.config_type("json"):
+            orig_config = draccus.parse(cls, config_file, args=[])
+
         if config_file is None:
             raise FileNotFoundError(f"{CONFIG_NAME} not found in {model_id}")
 
         with open(config_file) as f:
             config = json.load(f)
 
-        # A checkpoint cannot grant itself permission to execute code. Only the caller
-        # or explicit CLI/YAML overrides may opt in, including for a local cached copy.
-        config["trust_remote_code"] = trust_remote_code
-
-        # Resolve the concrete config subclass from the serialized "type" tag, then parse
-        # the config (with CLI overrides) directly for that class. The "type" key is
-        # stripped because draccus only consumes it when parsing the registry base class.
-        policy_type = config.pop("type", None)
-        if policy_type is None:
-            raise ValueError(f"Missing 'type' field in {CONFIG_NAME} of {model_id}")
-        try:
-            config_cls = cls.get_choice_class(policy_type)
-        except Exception as e:
-            raise ValueError(
-                f"Policy type '{policy_type}' (from {CONFIG_NAME} of {model_id}) is not registered. "
-                f"Available policy types: {cls.get_known_choices()}"
-            ) from e
-
+        config.pop("type")
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
             json.dump(config, f)
             config_file = f.name
 
         cli_overrides = policy_kwargs.pop("cli_overrides", [])
         with draccus.config_type("json"):
-            config = draccus.parse(config_cls, config_file, args=cli_overrides)
-
-        # The serialized config.json does not carry the source path, so parsing
-        # yields pretrained_path=None. Backfill it: downstream code (e.g.
-        # make_policy / make_pre_post_processors) silently builds an untrained
-        # processor pipeline without it, instead of loading the pretrained stats.
-        config.pretrained_path = Path(model_id)
-        config.pretrained_revision = revision
-        return config
+            return draccus.parse(orig_config.__class__, config_file, args=cli_overrides)

@@ -30,8 +30,6 @@ from lerobot.utils.constants import (
 from lerobot.utils.io_utils import deserialize_json_into_object, write_json
 from lerobot.utils.utils import flatten_dict, unflatten_dict
 
-from .praxis_adamw import AdamW
-
 # Type alias for parameters accepted by optimizer build() methods.
 # This matches PyTorch's optimizer signature while also supporting:
 # - dict[str, Parameter]: Named parameters for differential LR by name (e.g., XVLA)
@@ -53,11 +51,6 @@ class OptimizerConfig(draccus.ChoiceRegistry, abc.ABC):
     @property
     def type(self) -> str:
         return self.get_choice_name(self.__class__)
-
-    @property
-    def builds_multiple_optimizers(self) -> bool:
-        """True when build() returns a dict of optimizers (unsupported under sharded training)."""
-        return False
 
     @classmethod
     def default_choice_name(cls) -> str | None:
@@ -96,7 +89,6 @@ class AdamConfig(OptimizerConfig):
     eps: float = 1e-8
     weight_decay: float = 0.0
     grad_clip_norm: float = 10.0
-    fused: bool | None = None
 
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
@@ -112,7 +104,6 @@ class AdamWConfig(OptimizerConfig):
     eps: float = 1e-8
     weight_decay: float = 1e-2
     grad_clip_norm: float = 10.0
-    fused: bool | None = None
 
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
@@ -235,38 +226,6 @@ class XVLAAdamWConfig(OptimizerConfig):
         )
 
 
-@OptimizerConfig.register_subclass("praxis_adamw")
-@dataclass
-class PraxisAdamWConfig(OptimizerConfig):
-    """AdamW for the bfloat16 Praxis-1 weights, with stochastic rounding.
-
-    The defaults are the praxis fine-tuning recipe. A plain AdamW step rounds the new bfloat16
-    value to the nearest representable one, which at a learning rate of 3e-6 drops almost every
-    update; this optimizer rounds at random with the expected value kept. It also handles the
-    FSDP2 shards. `seed` fixes the rounding noise.
-
-    Attributes:
-        lr: The peak learning rate.
-        betas: AdamW moment coefficients.
-        eps: AdamW epsilon.
-        weight_decay: Decoupled weight decay (`lr * weight_decay` below about 3e-8 rounds to no decay).
-        grad_clip_norm: Gradient norm clip applied by the training loop.
-        seed: Seed of the stochastic rounding noise.
-    """
-
-    lr: float = 3e-6
-    betas: tuple[float, float] = (0.9, 0.95)
-    eps: float = 1e-8
-    weight_decay: float = 1e-4
-    grad_clip_norm: float = 1.0
-    seed: int = 0
-
-    def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
-        kwargs = asdict(self)
-        kwargs.pop("grad_clip_norm")
-        return AdamW(params, **kwargs)
-
-
 @OptimizerConfig.register_subclass("multi_adam")
 @dataclass
 class MultiAdamConfig(OptimizerConfig):
@@ -285,10 +244,6 @@ class MultiAdamConfig(OptimizerConfig):
     weight_decay: float = 0.0
     grad_clip_norm: float = 10.0
     optimizer_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    @property
-    def builds_multiple_optimizers(self) -> bool:
-        return True
 
     def build(self, params: OptimizerParams) -> dict[str, torch.optim.Optimizer]:
         """Build multiple Adam optimizers.
@@ -326,10 +281,9 @@ class MultiAdamConfig(OptimizerConfig):
 
 
 def save_optimizer_state(
-    optimizer: torch.optim.Optimizer | dict[str, torch.optim.Optimizer],
-    save_dir: Path,
+    optimizer: torch.optim.Optimizer | dict[str, torch.optim.Optimizer], save_dir: Path
 ) -> None:
-    """Save optimizer state to disk (non-sharded runs; sharded runs use the DCP channel).
+    """Save optimizer state to disk.
 
     Args:
         optimizer: Either a single optimizer or a dictionary of optimizers.

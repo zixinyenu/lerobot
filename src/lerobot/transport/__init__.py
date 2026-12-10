@@ -13,64 +13,17 @@
 # limitations under the License.
 
 """
-Transport backends with independently optional dependencies.
+gRPC transport layer for async inference.
 
-Zenoh requires ``lerobot[remote]`` only when used. Importing this namespace
-requires neither backend.
+Requires: ``pip install 'lerobot[grpcio-dep]'``
+
+Available modules (import directly)::
+
+    from lerobot.transport.utils import ...
 """
 
-from .protocol import (
-    CodecLimits,
-    Envelope,
-    ErrorCode,
-    MessageType,
-    ProtocolError,
-    RGBImage,
-    decode_message,
-    decode_reply,
-    encode_message,
-    query_reply,
-    validate_reply,
-    validate_segment,
-)
-from .zenoh import (
-    BoundedQueryable,
-    BoundedSubscriber,
-    PendingQuery,
-    PresenceEvent,
-    PresenceToken,
-    QueryCancelled,
-    TransportError,
-    ZenohConfig,
-    ZenohTransport,
-)
+from lerobot.utils.import_utils import require_package
 
-# NOTE: The RL gRPC modules (transport.utils, services_pb2, services_pb2_grpc) are intentionally NOT
-# re-exported here to avoid requiring lerobot[grpcio-dep].
-# Import from submodules: ``from lerobot.transport.utils import send_bytes_in_chunks``
+require_package("grpcio", extra="grpcio-dep", import_name="grpc")
 
-__all__ = [
-    # Protocol
-    "CodecLimits",
-    "Envelope",
-    "ErrorCode",
-    "MessageType",
-    "ProtocolError",
-    "RGBImage",
-    "decode_message",
-    "decode_reply",
-    "encode_message",
-    "query_reply",
-    "validate_reply",
-    "validate_segment",
-    # Zenoh
-    "BoundedQueryable",
-    "BoundedSubscriber",
-    "PendingQuery",
-    "PresenceEvent",
-    "PresenceToken",
-    "QueryCancelled",
-    "TransportError",
-    "ZenohConfig",
-    "ZenohTransport",
-]
+__all__: list[str] = []

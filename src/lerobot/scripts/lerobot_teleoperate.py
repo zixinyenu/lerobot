@@ -31,22 +31,6 @@ lerobot-teleoperate \
     --display_data=true
 ```
 
-To stream the data to Foxglove instead of Rerun, add ``--display_mode=foxglove``
-(then connect the Foxglove app to ``ws://127.0.0.1:8765``; override the port with ``--display_port=<port>``):
-
-```shell
-lerobot-teleoperate \
-    --robot.type=so101_follower \
-    --robot.port=/dev/tty.usbmodem58760431541 \
-    --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 1920, height: 1080, fps: 30}}" \
-    --robot.id=black \
-    --teleop.type=so101_leader \
-    --teleop.port=/dev/tty.usbmodem58760431551 \
-    --teleop.id=blue \
-    --display_data=true \
-    --display_mode=foxglove
-```
-
 Example teleoperation with bimanual so100:
 
 ```shell
@@ -65,16 +49,6 @@ lerobot-teleoperate \
   --teleop.right_arm_config.port=/dev/tty.usbmodem5A460819811 \
   --teleop.id=bimanual_leader \
   --display_data=true
-```
-
-Example driving a mobile robot's base from the keyboard, with no leader arm (the arm holds its position):
-
-```shell
-lerobot-teleoperate \
-  --robot.type=lekiwi_client \
-  --robot.remote_ip=172.18.134.136 \
-  --teleop.type=composite \
-  --teleop.base.type=keyboard
 ```
 
 """
@@ -98,33 +72,22 @@ from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
     bi_openarm_follower,
-    bi_rebot_b601_follower,
     bi_so_follower,
-    bi_yam_follower,
-    check_control_rate,
     earthrover_mini_plus,
-    episode_ended,
     hope_jr,
     koch_follower,
-    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
-    rebot_b601_follower,
-    sim_robot,
+    reachy2,
     so_follower,
-    start_episode,
     unitree_g1 as unitree_g1_robot,
-    yam_follower,
 )
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
     bi_openarm_leader,
-    bi_openarm_mini,
-    bi_rebot_102_leader,
     bi_so_leader,
-    composite,
     gamepad,
     homunculus,
     keyboard,
@@ -133,22 +96,19 @@ from lerobot.teleoperators import (  # noqa: F401
     omx_leader,
     openarm_leader,
     openarm_mini,
-    rebot_102_leader,
+    reachy2_teleoperator,
     so_leader,
     unitree_g1,
 )
-from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
-from lerobot.utils.visualization_utils import (
-    init_visualization,
-    log_visualization_data,
-    shutdown_visualization,
-)
+from lerobot.utils.visualization_utils import init_rerun, log_rerun_data, shutdown_rerun
 
 
 @dataclass
 class TeleoperateConfig:
+    # TODO: pepijn, steven: if more robots require multiple teleoperators (like lekiwi) its good to make this possibele in teleop.py and record.py with List[Teleoperator]
     teleop: TeleoperatorConfig
     robot: RobotConfig
     # Limit the maximum frames per second.
@@ -156,14 +116,11 @@ class TeleoperateConfig:
     teleop_time_s: float | None = None
     # Display all cameras on screen
     display_data: bool = False
-    # Visualization backend used when display_data is True: "rerun" or "foxglove".
-    display_mode: str = "rerun"
-    # For "rerun": IP of a remote server to send to. For "foxglove": interface to bind the WebSocket
-    # server to (127.0.0.1 for local only, 0.0.0.0 for all interfaces).
+    # Display data on a remote Rerun server
     display_ip: str | None = None
-    # For "rerun": port of the remote server. For "foxglove": port to bind the WebSocket server to.
+    # Port of the remote Rerun server
     display_port: int | None = None
-    # Whether to display compressed (JPEG) images instead of raw frames
+    # Whether to  display compressed images in Rerun
     display_compressed_images: bool = False
 
 
@@ -175,7 +132,6 @@ def teleop_loop(
     robot_action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction],
     robot_observation_processor: RobotProcessorPipeline[RobotObservation, RobotObservation],
     display_data: bool = False,
-    display_mode: str = "rerun",
     duration: float | None = None,
     display_compressed_images: bool = False,
 ):
@@ -188,10 +144,8 @@ def teleop_loop(
         teleop: The teleoperator device instance providing control actions.
         robot: The robot instance being controlled.
         fps: The target frequency for the control loop in frames per second.
-        display_data: If True, fetches robot observations and displays them in the console and the
-            visualization backend.
-        display_mode: Visualization backend to use when display_data is True ("rerun" or "foxglove").
-        display_compressed_images: If True, compresses images before sending them to the backend for display.
+        display_data: If True, fetches robot observations and displays them in the console and Rerun.
+        display_compressed_images: If True, compresses images before sending them to Rerun for display.
         duration: The maximum duration of the teleoperation loop in seconds. If None, the loop runs indefinitely.
         teleop_action_processor: An optional pipeline to process raw actions from the teleoperator.
         robot_action_processor: An optional pipeline to process actions before they are sent to the robot.
@@ -199,70 +153,56 @@ def teleop_loop(
     """
 
     display_len = max(len(key) for key in robot.action_features)
-    # Teleoperation writes no dataset, so a missed deadline costs control smoothness
-    # only.  The live readout below is the instantaneous rate; the timer adds the
-    # warning when the loop cannot keep up and the summary of where the time went.
-    timer = CycleTimer(fps, records_data=False)
     start = time.perf_counter()
-    try:
-        while True:
-            timer.tick()
-            loop_start = time.perf_counter()  # for the live readout below
+    while True:
+        loop_start = time.perf_counter()
 
-            with timer.section("observe"):
-                obs = robot.get_observation()
+        # Get robot observation
+        # Not really needed for now other than for visualization
+        # teleop_action_processor can take None as an observation
+        # given that it is the identity processor as default
+        obs = robot.get_observation()
 
-                if robot.name == "unitree_g1":
-                    teleop.send_feedback(obs)
+        if robot.name == "unitree_g1":
+            teleop.send_feedback(obs)
 
-            with timer.section("teleop"):
-                # Get teleop action
-                raw_action = teleop.get_action()
+        # Get teleop action
+        raw_action = teleop.get_action()
 
-                # Process teleop action through pipeline
-                teleop_action = teleop_action_processor((raw_action, obs))
+        # Process teleop action through pipeline
+        teleop_action = teleop_action_processor((raw_action, obs))
 
-                # Process action for robot through pipeline
-                robot_action_to_send = robot_action_processor((teleop_action, obs))
+        # Process action for robot through pipeline
+        robot_action_to_send = robot_action_processor((teleop_action, obs))
 
-            with timer.section("send"):
-                # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
-                _ = robot.send_action(robot_action_to_send)
+        # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
+        _ = robot.send_action(robot_action_to_send)
 
-            # A sim robot stops when its episode ends: start a new one, without counting the reset as loop time.
-            if episode_ended(robot):
-                start_episode(robot)
-                timer.restart()
+        if display_data:
+            # Process robot observation through pipeline
+            obs_transition = robot_observation_processor(obs)
 
-            if display_data:
-                with timer.section("telemetry"):
-                    # Process robot observation through pipeline
-                    obs_transition = robot_observation_processor(obs)
+            log_rerun_data(
+                observation=obs_transition,
+                action=teleop_action,
+                compress_images=display_compressed_images,
+            )
 
-                    log_visualization_data(
-                        display_mode,
-                        observation=obs_transition,
-                        action=teleop_action,
-                        compress_images=display_compressed_images,
-                    )
+            print("\n" + "-" * (display_len + 10))
+            print(f"{'NAME':<{display_len}} | {'NORM':>7}")
+            # Display the final robot action that was sent
+            for motor, value in robot_action_to_send.items():
+                print(f"{motor:<{display_len}} | {value:>7.2f}")
+            move_cursor_up(len(robot_action_to_send) + 3)
 
-                    print("\n" + "-" * (display_len + 10))
-                    print(f"{'NAME':<{display_len}} | {'NORM':>7}")
-                    # Display the final robot action that was sent
-                    for motor, value in robot_action_to_send.items():
-                        print(f"{motor:<{display_len}} | {value:>7.2f}")
-                    move_cursor_up(len(robot_action_to_send) + 3)
+        dt_s = time.perf_counter() - loop_start
+        precise_sleep(max(1 / fps - dt_s, 0.0))
+        loop_s = time.perf_counter() - loop_start
+        print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
+        move_cursor_up(1)
 
-            timer.wait()
-            loop_s = time.perf_counter() - loop_start
-            print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
-            move_cursor_up(1)
-
-            if duration is not None and time.perf_counter() - start >= duration:
-                return
-    finally:
-        # In `finally` so ^C — how a teleop session normally ends — still reports.
-        timer.log_run_summary()
+        if duration is not None and time.perf_counter() - start >= duration:
+            return
 
 
 @parser.wrap()
@@ -270,23 +210,16 @@ def teleoperate(cfg: TeleoperateConfig):
     init_logging()
     logging.info(pformat(asdict(cfg)))
     if cfg.display_data:
-        init_visualization(
-            cfg.display_mode, session_name="teleoperation", ip=cfg.display_ip, port=cfg.display_port
-        )
+        init_rerun(session_name="teleoperation", ip=cfg.display_ip, port=cfg.display_port)
     display_compressed_images = (
         True
         if (cfg.display_data and cfg.display_ip is not None and cfg.display_port is not None)
         else cfg.display_compressed_images
     )
 
+    teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
-    check_control_rate(robot, cfg.fps, "--fps")
-    teleop = make_teleoperator_from_config(
-        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
-    )
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
-        teleop, robot
-    )
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
     teleop.connect()
     robot.connect()
@@ -297,7 +230,6 @@ def teleoperate(cfg: TeleoperateConfig):
             robot=robot,
             fps=cfg.fps,
             display_data=cfg.display_data,
-            display_mode=cfg.display_mode,
             duration=cfg.teleop_time_s,
             teleop_action_processor=teleop_action_processor,
             robot_action_processor=robot_action_processor,
@@ -308,7 +240,7 @@ def teleoperate(cfg: TeleoperateConfig):
         pass
     finally:
         if cfg.display_data:
-            shutdown_visualization(cfg.display_mode)
+            shutdown_rerun()
         teleop.disconnect()
         robot.disconnect()
 

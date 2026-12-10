@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .bi_so_leader import BiSOLeader
-from .config_bi_so_leader import BiSOLeaderConfig
+from .bi_so_leader import BiSOLeader, BiSOLeaderConfig
 
 __all__ = ["BiSOLeader", "BiSOLeaderConfig"]

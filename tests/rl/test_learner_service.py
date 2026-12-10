@@ -16,8 +16,7 @@
 import threading
 import time
 from concurrent import futures
-from multiprocessing import Event
-from queue import Queue
+from multiprocessing import Event, Queue
 
 import pytest
 

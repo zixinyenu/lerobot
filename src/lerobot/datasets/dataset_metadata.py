@@ -14,45 +14,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
-import logging
-from collections.abc import Callable, Iterable
-from copy import deepcopy
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import packaging.version
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from huggingface_hub import snapshot_download, sync_bucket
-from huggingface_hub.constants import DEFAULT_REVISION
-from huggingface_hub.utils import WeakFileLock
+from huggingface_hub import snapshot_download
 
-from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
-from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
+from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.feature_utils import _validate_feature_names
-from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .compute_stats import aggregate_stats
-from .depth_utils import MM_PER_METRE
-from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
+from .feature_utils import create_empty_dataset_info
 from .io_utils import (
     get_file_size_in_mb,
     load_episodes,
     load_info,
     load_stats,
+    load_subtasks,
     load_tasks,
     write_info,
     write_stats,
     write_tasks,
 )
-from .language import DEFAULT_TOOLS
-from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
-    MissingVersionTagError,
     check_version_compatibility,
     get_safe_version,
     has_legacy_hub_download_metadata,
@@ -60,8 +50,6 @@ from .utils import (
     update_chunk_file_indices,
 )
 from .video_utils import get_video_info
-
-logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
 
@@ -81,11 +69,7 @@ class LeRobotDatasetMetadata:
         revision: str | None = None,
         force_cache_sync: bool = False,
         metadata_buffer_size: int = 10,
-        *,
-        repo_type: Literal["dataset", "bucket"] = "dataset",
-        token: str | bool | None = None,
-        subfolder: str | None = None,
-    ) -> None:
+    ):
         """Load or download metadata for an existing LeRobot dataset.
 
         Attempts to load metadata from local disk. If files are missing or
@@ -99,74 +83,43 @@ class LeRobotDatasetMetadata:
                 existing local datasets are still looked up under
                 ``$HF_LEROBOT_HOME/{repo_id}``, but Hub downloads use a
                 revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``.
+                ``$HF_LEROBOT_HOME/hub``.
             revision: Git revision (branch, tag, or commit hash). Defaults to
-                the current codebase version, falling back to the default Hub
-                branch when the repository has no version tags.
+                the current codebase version.
             force_cache_sync: If ``True``, re-download metadata from the Hub
                 even when local files exist.
             metadata_buffer_size: Number of episode metadata records to buffer
                 in memory before flushing to parquet.
-            repo_type: Repository type: "dataset" (default) or "bucket" for an
-                HF Storage Bucket streamed over hf://buckets/.
-            token: Authentication token used for Hub requests. Pass a string
-                token, ``True`` to require the locally stored token, ``False``
-                to disable authentication, or ``None`` to use the Hugging Face
-                Hub default.
-            subfolder: Path of the dataset inside its Hub repository or Storage
-                Bucket, for repositories or buckets that hold several datasets.
-                Only this folder is downloaded or synced.
         """
-        if repo_type not in ("dataset", "bucket"):
-            raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
-        validate_dataset_subfolder(subfolder)
-        self.subfolder = subfolder
-
         self.repo_id = repo_id
-        self.repo_type = repo_type
-        self._requested_revision: str | None = revision or None
-        self.revision: str | None = self._requested_revision or CODEBASE_VERSION
+        self.revision = revision if revision else CODEBASE_VERSION
         self._requested_root = Path(root) if root is not None else None
-        if self._requested_root is not None:
-            repo_root = self._requested_root
-        elif self.repo_type == "bucket":
-            repo_root = HF_LEROBOT_HUB_CACHE / ("buckets--" + self.repo_id.replace("/", "--"))
-        else:
-            repo_root = HF_LEROBOT_HOME / repo_id
-        self.root = repo_root / (self.subfolder or "")
-        self._pq_writer: pq.ParquetWriter | None = None
-        self.latest_episode: dict | None = None
+        self.root = self._requested_root if self._requested_root is not None else HF_LEROBOT_HOME / repo_id
+        self._pq_writer = None
+        self.latest_episode = None
         self._metadata_buffer: list[dict] = []
         self._metadata_buffer_size = metadata_buffer_size
         self._finalized = False
 
-        metadata_lock = contextlib.nullcontext()
-        if self.repo_type == "bucket":
-            self.root.parent.mkdir(parents=True, exist_ok=True)
-            metadata_lock = WeakFileLock(self.root.parent / f".{self.root.name}.lock")
+        try:
+            if force_cache_sync or (
+                self._requested_root is None and has_legacy_hub_download_metadata(self.root)
+            ):
+                raise FileNotFoundError
+            self._load_metadata()
+        except (FileNotFoundError, NotADirectoryError):
+            if is_valid_version(self.revision):
+                self.revision = get_safe_version(self.repo_id, self.revision)
 
-        with metadata_lock:
-            try:
-                if force_cache_sync or (
-                    self._requested_root is None and has_legacy_hub_download_metadata(repo_root)
-                ):
-                    raise FileNotFoundError
-                self._load_metadata()
-            except (FileNotFoundError, NotADirectoryError):
-                self.revision = self._resolve_revision(token=token)
-
-                meta_pattern = f"{self.subfolder}/meta/" if self.subfolder else "meta/"
-                self._pull_from_repo(allow_patterns=meta_pattern, token=token)
-                self._load_metadata()
+            self._pull_from_repo(allow_patterns="meta/")
+            self._load_metadata()
 
     def _flush_metadata_buffer(self) -> None:
         """Write all buffered episode metadata to parquet file."""
         if not hasattr(self, "_metadata_buffer") or len(self._metadata_buffer) == 0:
             return
 
-        combined_dict: dict[str, list] = {}
+        combined_dict = {}
         for episode_dict in self._metadata_buffer:
             for key, value in episode_dict.items():
                 if key not in combined_dict:
@@ -188,12 +141,6 @@ class LeRobotDatasetMetadata:
             self._pq_writer = pq.ParquetWriter(
                 path, schema=table.schema, compression="snappy", use_dictionary=True
             )
-        else:
-            # Column order in `combined_dict` follows the source episode dict's insertion
-            # order, which can differ between batches (e.g. episodes originally stored in
-            # different parquet shards with different column orders). Realign to the
-            # writer's established schema so `write_table` doesn't reject a reordered match.
-            table = table.select(self._pq_writer.schema.names)
 
         self._pq_writer.write_table(table)
 
@@ -228,8 +175,9 @@ class LeRobotDatasetMetadata:
     def _load_metadata(self):
         self.info = load_info(self.root)
         check_version_compatibility(self.repo_id, self._version, CODEBASE_VERSION)
-        self.tasks = load_tasks(self.root) if self.total_tasks > 0 else None
-        self.episodes = load_episodes(self.root) if self.total_episodes > 0 else None
+        self.tasks = load_tasks(self.root)
+        self.subtasks = load_subtasks(self.root)
+        self.episodes = load_episodes(self.root)
         self.stats = load_stats(self.root)
 
     def ensure_readable(self) -> None:
@@ -265,41 +213,11 @@ class LeRobotDatasetMetadata:
         filtered = self.episodes.filter(combined, keep_in_memory=True, load_from_cache_file=False)
         return sorted(int(idx) for idx in filtered["episode_index"])
 
-    def _resolve_revision(self, *, token: str | bool | None = None) -> str | None:
-        if self.repo_type == "bucket" or self.revision is None or not is_valid_version(self.revision):
-            return self.revision
-        try:
-            if token is None:
-                return get_safe_version(self.repo_id, self.revision)
-            return get_safe_version(self.repo_id, self.revision, token=token)
-        except MissingVersionTagError:
-            if self._requested_revision is not None:
-                raise
-            logger.warning(
-                "No version tags found for %s. Falling back to %r.",
-                self.repo_id,
-                DEFAULT_REVISION,
-            )
-            return DEFAULT_REVISION
-
     def _pull_from_repo(
         self,
         allow_patterns: list[str] | str | None = None,
         ignore_patterns: list[str] | str | None = None,
-        *,
-        token: str | bool | None = None,
     ) -> None:
-        if self.repo_type == "bucket":
-            self.root.mkdir(parents=True, exist_ok=True)
-            sync_bucket(
-                f"{self.url_root}/meta",
-                str(self.root / "meta"),
-                delete=True,
-                quiet=True,
-                token=token,
-            )
-            return
-        token_kwargs = {} if token is None else {"token": token}
         if self._requested_root is None:
             self.root = Path(
                 snapshot_download(
@@ -309,9 +227,8 @@ class LeRobotDatasetMetadata:
                     cache_dir=HF_LEROBOT_HUB_CACHE,
                     allow_patterns=allow_patterns,
                     ignore_patterns=ignore_patterns,
-                    **token_kwargs,
                 )
-            ) / (self.subfolder or "")
+            )
             return
 
         self._requested_root.mkdir(exist_ok=True, parents=True)
@@ -322,14 +239,13 @@ class LeRobotDatasetMetadata:
             local_dir=self._requested_root,
             allow_patterns=allow_patterns,
             ignore_patterns=ignore_patterns,
-            **token_kwargs,
         )
-        self.root = self._requested_root / (self.subfolder or "")
+        self.root = self._requested_root
 
     @property
     def url_root(self) -> str:
         """Hugging Face Hub URL root for this dataset."""
-        return dataset_location(self.repo_id, repo_type=self.repo_type, subfolder=self.subfolder).uri
+        return f"hf://datasets/{self.repo_id}"
 
     @property
     def _version(self) -> packaging.version.Version:
@@ -373,7 +289,6 @@ class LeRobotDatasetMetadata:
 
         Raises:
             IndexError: If ``ep_index`` is out of range.
-            ValueError: If the dataset stores no videos (no ``video_path`` template).
         """
         if self.episodes is None:
             self.episodes = load_episodes(self.root)
@@ -384,16 +299,8 @@ class LeRobotDatasetMetadata:
         ep = self.episodes[ep_index]
         chunk_idx = ep[f"videos/{vid_key}/chunk_index"]
         file_idx = ep[f"videos/{vid_key}/file_index"]
-        video_path_template = self.video_path
-        if video_path_template is None:
-            raise ValueError(f"Dataset '{self.repo_id}' has no video_path template: it stores no videos.")
-        fpath = video_path_template.format(video_key=vid_key, chunk_index=chunk_idx, file_index=file_idx)
+        fpath = self.video_path.format(video_key=vid_key, chunk_index=chunk_idx, file_index=file_idx)
         return Path(fpath)
-
-    @property
-    def storage_format(self) -> str:
-        """Format holding the underlying data files (``"lerobot"`` by default)."""
-        return self.info.storage_format or DEFAULT_STORAGE_FORMAT
 
     @property
     def data_path(self) -> str:
@@ -431,91 +338,9 @@ class LeRobotDatasetMetadata:
         return [key for key, ft in self.features.items() if ft["dtype"] == "video"]
 
     @property
-    def depth_keys(self) -> list[str]:
-        """Keys to access depth-map modalities stored as videos or images.
-
-        A depth key is a feature whose ``info`` dict carries ``"is_depth_map": True``
-        (or the legacy ``"video.is_depth_map"`` inside ``info`` or ``video_info``).
-        """
-
-        return [key for key, ft in self.features.items() if is_depth_map(ft)]
-
-    def rescale_depth_stats(self, output_unit: str) -> None:
-        """Rescale depth feature stats in place from their recorded unit to ``output_unit``.
-
-        Depth stats are stored in the unit the frames were recorded in
-        (``features[key]["info"]["depth_unit"]``), while frames are returned in
-        ``output_unit`` on read. This converts the unit-bearing stat entries so
-        stats match the frames consumers see.
-        """
-        missing_unit_keys = [
-            key for key in self.depth_keys if (self.features[key].get("info") or {}).get("depth_unit") is None
-        ]
-        if missing_unit_keys:
-            logger.warning(
-                f"Depth feature(s) {missing_unit_keys} have no recorded 'depth_unit' in their info. "
-                f"Depth maps and stats for these keys will be returned AS IS, with no unit conversion "
-                f"to the requested output unit {output_unit!r}. Re-record the dataset or set 'depth_unit' "
-                f"in the feature info (meta/info.json) to enable conversion."
-            )
-        if self.stats is None:
-            return
-        for key in self.depth_keys:
-            stored_unit = (self.features[key].get("info") or {}).get("depth_unit")
-            if stored_unit is None or stored_unit == output_unit or key not in self.stats:
-                continue
-            factor = MM_PER_METRE if stored_unit == DEPTH_METER_UNIT else 1.0 / MM_PER_METRE
-            self.stats[key] = {
-                stat: value if stat == "count" else value * factor for stat, value in self.stats[key].items()
-            }
-
-    @property
     def camera_keys(self) -> list[str]:
         """Keys to access visual modalities (regardless of their storage method)."""
         return [key for key, ft in self.features.items() if ft["dtype"] in ["video", "image"]]
-
-    @property
-    def has_language_columns(self) -> bool:
-        """Return ``True`` if the dataset declares any language column.
-
-        Used to gate language-aware code paths (collate, render step) so
-        unannotated datasets keep PyTorch's default collate behavior.
-        """
-        return any(col in self.features for col in LANGUAGE_COLUMNS)
-
-    @property
-    def tools(self) -> list[dict]:
-        """OpenAI-style tool schemas declared by this dataset.
-
-        Read from ``meta/info.json["tools"]``. Returns a copy, so callers
-        can mutate the result safely. Falls back to
-        :data:`lerobot.datasets.language.DEFAULT_TOOLS` (the canonical
-        ``say`` schema) when the dataset doesn't declare any — that way
-        unannotated datasets and chat-template consumers
-        (``apply_chat_template(messages, tools=meta.tools)``) keep
-        working out of the box.
-
-        Implementations live under :mod:`lerobot.tools` (one file per
-        tool); see ``docs/source/tools.mdx`` for the authoring guide.
-        """
-        declared = self.info.tools
-        if declared:
-            return [dict(t) for t in declared]
-        return [dict(t) for t in DEFAULT_TOOLS]
-
-    @tools.setter
-    def tools(self, value: list[dict] | None) -> None:
-        """Persist a tool catalog to ``meta/info.json`` and reload metadata.
-
-        Writes ``value`` into the on-disk ``info.json`` (or clears the
-        ``tools`` key when ``value`` is ``None`` or empty), then reloads
-        ``self.info`` so the in-memory metadata matches what's on disk.
-        Saves callers from hand-editing ``info.json`` and re-instantiating
-        the metadata object.
-        """
-        self.info.tools = [dict(t) for t in value] if value else None
-        write_info(self.info, self.root)
-        self.info = load_info(self.root)
 
     @property
     def names(self) -> dict[str, list | dict]:
@@ -709,59 +534,19 @@ class LeRobotDatasetMetadata:
         self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats is not None else episode_stats
         write_stats(self.stats, self.root)
 
-    def update_video_info(
-        self,
-        video_key: str | None = None,
-        video_encoder: VideoEncoderConfig | None = None,
-        preserve_keys: Iterable[str] | None = None,
-    ) -> None:
-        """Populate or refresh per-feature video info in ``info.json``.
-
+    def update_video_info(self, video_key: str | None = None) -> None:
+        """
         Warning: this function writes info from first episode videos, implicitly assuming that all videos have
         been encoded the same way. Also, this means it assumes the first episode exists.
-
-        Always re-probes the videos and overwrites existing info for every recomputed
-        key. ``preserve_keys`` lists keys whose existing values must be kept (e.g.
-        data-intrinsic entries like ``is_depth_map`` and depth quantization params)
-        instead of being recomputed.
-
-        Args:
-            video_key: If provided, only update this video key. Otherwise update
-                all video keys in the dataset.
-            video_encoder: Encoder configuration used to produce the
-                videos. When provided, its fields are recorded as
-                ``video.<field>`` entries alongside the stream-derived
-                ``video.*`` entries (see :func:`get_video_info`).
-            preserve_keys: Keys whose existing values are kept instead of being
-                recomputed. ``None`` (default) recomputes every key.
         """
         if video_key is not None and video_key not in self.video_keys:
             raise ValueError(f"Video key {video_key} not found in dataset")
 
         video_keys = [video_key] if video_key is not None else self.video_keys
-        if not video_keys:
-            return
-        video_path_template = self.video_path
-        if video_path_template is None:
-            raise ValueError(f"Dataset '{self.repo_id}' has no video_path template: it stores no videos.")
-        preserve_set = set(preserve_keys or ())
         for key in video_keys:
-            feature = self.info.features[key]
-            existing = feature.get("info") or {}
-            video_path = self.root / video_path_template.format(video_key=key, chunk_index=0, file_index=0)
-            new_info = get_video_info(video_path, video_encoder=video_encoder)
-            # Drop preserved keys so the existing values win on merge.
-            new_info = {k: v for k, v in new_info.items() if k not in preserve_set}
-            feature["info"] = {**existing, **new_info}
-            # Migrate any legacy depth marker (in ``info`` or a separate ``video_info`` dict)
-            # to the canonical ``is_depth_map`` key.
-            video_info = feature.get("video_info")
-            had_legacy = "video.is_depth_map" in feature["info"] or (
-                isinstance(video_info, dict) and "video.is_depth_map" in video_info
-            )
-            canonicalize_depth_marker(feature)
-            if had_legacy:
-                logger.warning(f"Migrated legacy depth marker to 'is_depth_map' for feature {key!r}.")
+            if not self.features[key].get("info", None):
+                video_path = self.root / self.video_path.format(video_key=key, chunk_index=0, file_index=0)
+                self.info.features[key]["info"] = get_video_info(video_path)
 
     def update_chunk_settings(
         self,
@@ -834,8 +619,6 @@ class LeRobotDatasetMetadata:
         chunks_size: int | None = None,
         data_files_size_in_mb: int | None = None,
         video_files_size_in_mb: int | None = None,
-        *,
-        subfolder: str | None = None,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
@@ -849,9 +632,7 @@ class LeRobotDatasetMetadata:
                 type/shape metadata.
             robot_type: Optional robot type string stored in metadata.
             root: Local directory for the dataset. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``. The dataset directory must not already exist.
+                ``$HF_LEROBOT_HOME/{repo_id}``. Must not already exist.
             use_videos: If ``True``, visual modalities are encoded as MP4 videos.
             metadata_buffer_size: Number of episode metadata records to buffer
                 before flushing to parquet.
@@ -861,27 +642,22 @@ class LeRobotDatasetMetadata:
                 default.
             video_files_size_in_mb: Max video file size in MB. ``None`` uses the
                 default.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets.
 
         Returns:
             A new :class:`LeRobotDatasetMetadata` instance.
         """
-        validate_dataset_subfolder(subfolder)
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
-        obj.repo_type = "dataset"
-        obj.subfolder = subfolder
         obj._requested_root = Path(root) if root is not None else None
-        repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
-        obj.root = repo_root / (obj.subfolder or "")
+        obj.root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
 
         obj.root.mkdir(parents=True, exist_ok=False)
 
-        features = {**deepcopy(features), **DEFAULT_FEATURES}
+        features = {**features, **DEFAULT_FEATURES}
         _validate_feature_names(features)
 
         obj.tasks = None
+        obj.subtasks = None
         obj.episodes = None
         obj.stats = None
         obj.info = create_empty_dataset_info(
@@ -900,7 +676,6 @@ class LeRobotDatasetMetadata:
                 "Either remove video features from the features dict, or set 'use_videos=True'."
             )
         write_info(obj.info, obj.root)
-        obj._requested_revision = None
         obj.revision = None
         obj._pq_writer = None
         obj.latest_episode = None

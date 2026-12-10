@@ -17,11 +17,11 @@
 import logging
 import threading
 from collections import deque
-from collections.abc import Mapping
 from pprint import pformat
 from typing import TYPE_CHECKING
 
-from lerobot.motors import MotorCalibration, MotorNormMode
+from lerobot.motors import MotorCalibration
+from lerobot.motors.motors_bus import MotorNormMode
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.import_utils import _serial_available, require_package
 
@@ -106,8 +106,7 @@ class HomunculusGlove(Teleoperator):
         # running EMA value per joint – lazily initialised on first read
         self._ema: dict[str, float | None] = dict.fromkeys(self._buffers)
 
-        # latest raw joint positions produced by `_read_loop`
-        self._state: dict[str, int] | None = None
+        self._state: dict[str, float] | None = None
         self.new_state_event = threading.Event()
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._read_loop, daemon=True, name=f"{self} _read_loop")
@@ -198,8 +197,8 @@ class HomunculusGlove(Teleoperator):
         display_len = max(len(key) for key in joints)
 
         start_positions = self._read(joints, normalize=False)
-        mins = {joint: int(pos) for joint, pos in start_positions.items()}
-        maxes = mins.copy()
+        mins = start_positions.copy()
+        maxes = start_positions.copy()
 
         user_pressed_enter = False
         while not user_pressed_enter:
@@ -260,22 +259,21 @@ class HomunculusGlove(Teleoperator):
             self._buffers[joint].append(value)
 
             # initialise on first run
-            prev = self._ema[joint]
-            ema = float(value) if prev is None else self.alpha * value + (1 - self.alpha) * prev
-            self._ema[joint] = ema
+            if self._ema[joint] is None:
+                self._ema[joint] = float(value)
+            else:
+                self._ema[joint] = self.alpha * value + (1 - self.alpha) * self._ema[joint]
 
             # Convert back to int for compatibility with normalization
-            smoothed[joint] = int(round(ema))
+            smoothed[joint] = int(round(self._ema[joint]))
         return smoothed
 
     def _read(
         self, joints: list[str] | None = None, normalize: bool = True, timeout: float = 1
-    ) -> Mapping[str, float]:
+    ) -> dict[str, int | float]:
         """
         Return the most recent (single) values from self.last_d,
         optionally applying calibration.
-
-        Values are the EMA-smoothed integers when `normalize=False` and floats otherwise.
         """
         if not self.new_state_event.wait(timeout=timeout):
             raise TimeoutError(f"{self}: Timed out waiting for state after {timeout}s.")
@@ -292,10 +290,13 @@ class HomunculusGlove(Teleoperator):
             state = {k: v for k, v in state.items() if k in joints}
 
         # Apply EMA smoothing to raw values first
-        smoothed = self._apply_ema(state)
+        state = self._apply_ema(state)
 
         # Then normalize if requested
-        return self._normalize(smoothed) if normalize else smoothed
+        if normalize:
+            state = self._normalize(state)
+
+        return state
 
     def _read_loop(self):
         """
